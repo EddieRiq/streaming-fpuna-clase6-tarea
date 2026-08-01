@@ -1,0 +1,2 @@
+﻿Comando: uv run marimo check --strict notebook.py
+Resultado: exit 0, sin errores.
