@@ -303,16 +303,20 @@ def _(
             expiry=beam.DoFn.TimerParam(EXPIRY),
         ):
             """Emitir el elemento completo solo en su primera aparición."""
-            raise NotImplementedError(
-                "TODO 5: implementar DeduplicatePayments.process"
-            )
+            _, event = element
+            event_id = event["event_id"]
+
+            if event_id in seen_ids.read():
+                return
+
+            seen_ids.add(event_id)
+            expiry.set(window.end)
+            yield element
 
         @on_timer(EXPIRY)
         def expire(self, seen_ids=beam.DoFn.StateParam(SEEN_IDS)):
             """Limpiar el estado cuando vence el timer de event time."""
-            raise NotImplementedError(
-                "TODO 5b: implementar DeduplicatePayments.expire"
-            )
+            seen_ids.clear()
 
     return
 
