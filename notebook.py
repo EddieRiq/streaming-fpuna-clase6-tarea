@@ -384,7 +384,7 @@ def _(mo):
 def _(Any):
     def make_idempotency_key(result: dict[str, Any]) -> str:
         """Construir merchant_id|window_start para un resultado lógico."""
-        raise NotImplementedError("TODO 7: implementar make_idempotency_key")
+        return f"{result['merchant_id']}|{result['window_start']}"
 
     def simulate_sink_retries(
         results: list[dict[str, Any]],
@@ -397,7 +397,30 @@ def _(Any):
         En modo idempotente, múltiples intentos del mismo resultado deben dejar
         una sola fila materializada. En modo append, cada intento agrega una.
         """
-        raise NotImplementedError("TODO 8: implementar simulate_sink_retries")
+        audit: list[dict[str, Any]] = []
+        upsert_sink: dict[str, dict[str, Any]] = {}
+        append_sink: list[dict[str, Any]] = []
+        operation = "UPSERT" if idempotent else "POST"
+
+        for result in results:
+            idempotency_key = make_idempotency_key(result)
+
+            for attempt in range(1, attempts + 1):
+                row = {
+                    **result,
+                    "idempotency_key": idempotency_key,
+                    "attempt": attempt,
+                    "operation": operation,
+                }
+                audit.append(row)
+
+                if idempotent:
+                    upsert_sink[idempotency_key] = row
+                else:
+                    append_sink.append(row)
+
+        materialized = list(upsert_sink.values()) if idempotent else append_sink
+        return materialized, audit
 
     return
 
