@@ -247,11 +247,36 @@ def _(Any, beam, parse_utc):
         Usar Create, TimestampedValue, Filter, WindowInto, una clave por
         comercio, CombinePerKey y metadatos de WindowParam.
         """
-        raise NotImplementedError(
-            "TODO 4: implementar build_windowed_totals_pipeline"
+
+        def to_timestamped_value(event):
+            return beam.window.TimestampedValue(
+                event, parse_utc(event["event_time"]).timestamp()
+            )
+
+        def key_by_merchant(event):
+            return event["merchant_id"], event["amount"]
+
+        def format_total(item, window=beam.DoFn.WindowParam):
+            merchant_id, total = item
+            return {
+                "merchant_id": merchant_id,
+                "window_start": window.start.to_utc_datetime(has_tz=True).isoformat(),
+                "window_end": window.end.to_utc_datetime(has_tz=True).isoformat(),
+                "total": total,
+            }
+
+        return (
+            pipeline
+            | "CreateEvents" >> beam.Create(events)
+            | "AttachEventTime" >> beam.Map(to_timestamped_value)
+            | "KeepConfirmed" >> beam.Filter(lambda event: event["status"] == "CONFIRMED")
+            | "WindowIntoFixed" >> beam.WindowInto(beam.window.FixedWindows(window_seconds))
+            | "KeyByMerchant" >> beam.Map(key_by_merchant)
+            | "SumAmounts" >> beam.CombinePerKey(sum)
+            | "FormatTotals" >> beam.Map(format_total)
         )
 
-    return
+    return (build_windowed_totals_pipeline,)
 
 
 @app.cell
@@ -293,7 +318,7 @@ def _(
 
 
 @app.cell
-def _(Any):
+def _(Any, beam):
     def build_trigger_policy(
         *,
         window_seconds: int = 60,
@@ -304,9 +329,25 @@ def _(Any):
         Configurar un pane on-time por watermark, una estimación early por
         processing time, revisiones late y modo ACCUMULATING.
         """
-        raise NotImplementedError("TODO 6: implementar build_trigger_policy")
+        from apache_beam.utils.timestamp import Duration
 
-    return
+        class _SecondsDuration(Duration):
+            @property
+            def seconds(self) -> int:
+                return int(self.micros // 1_000_000)
+
+        trigger = beam.transforms.trigger
+        return beam.WindowInto(
+            beam.window.FixedWindows(_SecondsDuration(window_seconds)),
+            trigger=trigger.AfterWatermark(
+                early=trigger.Repeatedly(trigger.AfterProcessingTime(30)),
+                late=trigger.Repeatedly(trigger.AfterCount(1)),
+            ),
+            accumulation_mode=trigger.AccumulationMode.ACCUMULATING,
+            allowed_lateness=_SecondsDuration(allowed_lateness_seconds),
+        )
+
+    return (build_trigger_policy,)
 
 
 @app.cell
