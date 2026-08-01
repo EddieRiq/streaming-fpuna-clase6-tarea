@@ -79,3 +79,29 @@ Entregar un repositorio propio que incluya:
 
 No modificar `data/payments.jsonl`; puede agregarse un conjunto de datos
 adicional para las pruebas.
+
+## Decisiones de implementación
+
+El pipeline usa `event_time` para asignar cada pago a una ventana fija de un minuto. El tiempo de llegada se conserva para medir el atraso, pero no define la ventana del resultado.
+
+Solo se acumulan eventos con estado `CONFIRMED`. La deduplicación usa `event_id` y queda aislada por `merchant_id`, por lo que dos comercios pueden tener el mismo identificador sin compartir estado.
+
+La política temporal admite hasta 120 segundos de atraso y usa panes acumulativos. Cada revisión contiene el total conocido para el comercio y la ventana. El estado de deduplicación se limpia mediante un timer de tiempo de evento.
+
+La salida usa la clave `merchant_id|window_start`. Los reintentos se escriben mediante `UPSERT`, por lo que varias escrituras del mismo resultado dejan una sola fila materializada. La simulación también incluye un modo append-only para mostrar qué ocurre cuando el sink no es idempotente.
+
+## Verificación
+
+La entrega se verificó con:
+
+    uv run pytest
+    uv run ruff check notebook.py
+    uv run marimo check --strict notebook.py
+
+Resultado:
+
+    13 passed
+    All checks passed!
+    marimo check --strict: exit 0
+
+Los resultados completos están en la carpeta `evidence/`.
