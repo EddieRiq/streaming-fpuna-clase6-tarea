@@ -73,9 +73,16 @@ def _(mo):
 def _(datetime):
     def parse_utc(raw_value: str) -> datetime:
         """Convertir un timestamp ISO-8601 terminado en Z a datetime UTC."""
-        raise NotImplementedError("TODO 1: implementar parse_utc")
+        if not isinstance(raw_value, str) or not raw_value.endswith("Z"):
+            raise ValueError(
+                f"Se esperaba un timestamp ISO-8601 UTC terminado en 'Z': {raw_value!r}"
+            )
+        try:
+            return datetime.fromisoformat(raw_value[:-1] + "+00:00")
+        except ValueError as error:
+            raise ValueError(f"Timestamp inválido: {raw_value!r}") from error
 
-    return
+    return (parse_utc,)
 
 
 @app.cell
@@ -103,13 +110,24 @@ def _(datetime):
         size_seconds: int = 60,
     ) -> tuple[datetime, datetime]:
         """Retornar los límites [inicio, fin) de la ventana fija."""
-        raise NotImplementedError("TODO 2: implementar assign_fixed_window")
+        if timestamp.tzinfo is None:
+            raise ValueError("timestamp debe ser timezone-aware")
+        if size_seconds <= 0:
+            raise ValueError("size_seconds debe ser positivo")
 
-    return
+        epoch_seconds = timestamp.timestamp()
+        window_start_epoch = epoch_seconds - (epoch_seconds % size_seconds)
+        start = datetime.fromtimestamp(window_start_epoch, tz=timestamp.tzinfo)
+        end = datetime.fromtimestamp(
+            window_start_epoch + size_seconds, tz=timestamp.tzinfo
+        )
+        return start, end
+
+    return (assign_fixed_window,)
 
 
 @app.cell
-def _(Any, Iterable):
+def _(Any, Iterable, assign_fixed_window, parse_utc):
     def summarize_payments(
         events: Iterable[dict[str, Any]],
         *,
@@ -130,9 +148,67 @@ def _(Any, Iterable):
         `reason`. `revision` es verdadero cuando un evento aceptado llega
         después del cierre de su ventana.
         """
-        raise NotImplementedError("TODO 3: implementar summarize_payments")
+        ordered_events = sorted(events, key=lambda event: event["arrival_time"])
 
-    return
+        totals: dict[tuple[str, str], dict[str, Any]] = {}
+        audit: list[dict[str, Any]] = []
+        seen_ids_by_merchant: dict[str, set[str]] = {}
+
+        for event in ordered_events:
+            event_id = event["event_id"]
+            merchant_id = event["merchant_id"]
+            event_dt = parse_utc(event["event_time"])
+            arrival_dt = parse_utc(event["arrival_time"])
+            delay_seconds = int((arrival_dt - event_dt).total_seconds())
+            window_start, window_end = assign_fixed_window(event_dt, window_seconds)
+            too_late = delay_seconds > allowed_lateness_seconds
+
+            merchant_seen = seen_ids_by_merchant.setdefault(merchant_id, set())
+            duplicate = deduplicate and event_id in merchant_seen
+
+            accepted = False
+            revision = False
+
+            if event["status"] != "CONFIRMED":
+                reason = "not_confirmed"
+            elif duplicate:
+                reason = "duplicate"
+            elif too_late:
+                reason = "too_late"
+            else:
+                accepted = True
+                revision = arrival_dt > window_end
+                reason = "accepted"
+                merchant_seen.add(event_id)
+
+                key = (merchant_id, window_start.isoformat())
+                bucket = totals.setdefault(
+                    key,
+                    {
+                        "merchant_id": merchant_id,
+                        "window_start": window_start.isoformat(),
+                        "window_end": window_end.isoformat(),
+                        "total": 0,
+                    },
+                )
+                bucket["total"] += event["amount"]
+
+            audit.append(
+                {
+                    "event_id": event_id,
+                    "merchant_id": merchant_id,
+                    "delay_seconds": delay_seconds,
+                    "duplicate": duplicate,
+                    "too_late": too_late,
+                    "accepted": accepted,
+                    "revision": revision,
+                    "reason": reason,
+                }
+            )
+
+        return list(totals.values()), audit
+
+    return (summarize_payments,)
 
 
 @app.cell
@@ -171,11 +247,36 @@ def _(Any, beam, parse_utc):
         Usar Create, TimestampedValue, Filter, WindowInto, una clave por
         comercio, CombinePerKey y metadatos de WindowParam.
         """
-        raise NotImplementedError(
-            "TODO 4: implementar build_windowed_totals_pipeline"
+
+        def to_timestamped_value(event):
+            return beam.window.TimestampedValue(
+                event, parse_utc(event["event_time"]).timestamp()
+            )
+
+        def key_by_merchant(event):
+            return event["merchant_id"], event["amount"]
+
+        def format_total(item, window=beam.DoFn.WindowParam):
+            merchant_id, total = item
+            return {
+                "merchant_id": merchant_id,
+                "window_start": window.start.to_utc_datetime(has_tz=True).isoformat(),
+                "window_end": window.end.to_utc_datetime(has_tz=True).isoformat(),
+                "total": total,
+            }
+
+        return (
+            pipeline
+            | "CreateEvents" >> beam.Create(events)
+            | "AttachEventTime" >> beam.Map(to_timestamped_value)
+            | "KeepConfirmed" >> beam.Filter(lambda event: event["status"] == "CONFIRMED")
+            | "WindowIntoFixed" >> beam.WindowInto(beam.window.FixedWindows(window_seconds))
+            | "KeyByMerchant" >> beam.Map(key_by_merchant)
+            | "SumAmounts" >> beam.CombinePerKey(sum)
+            | "FormatTotals" >> beam.Map(format_total)
         )
 
-    return
+    return (build_windowed_totals_pipeline,)
 
 
 @app.cell
@@ -217,7 +318,7 @@ def _(
 
 
 @app.cell
-def _(Any):
+def _(Any, beam):
     def build_trigger_policy(
         *,
         window_seconds: int = 60,
@@ -228,9 +329,25 @@ def _(Any):
         Configurar un pane on-time por watermark, una estimación early por
         processing time, revisiones late y modo ACCUMULATING.
         """
-        raise NotImplementedError("TODO 6: implementar build_trigger_policy")
+        from apache_beam.utils.timestamp import Duration
 
-    return
+        class _SecondsDuration(Duration):
+            @property
+            def seconds(self) -> int:
+                return int(self.micros // 1_000_000)
+
+        trigger = beam.transforms.trigger
+        return beam.WindowInto(
+            beam.window.FixedWindows(_SecondsDuration(window_seconds)),
+            trigger=trigger.AfterWatermark(
+                early=trigger.Repeatedly(trigger.AfterProcessingTime(30)),
+                late=trigger.Repeatedly(trigger.AfterCount(1)),
+            ),
+            accumulation_mode=trigger.AccumulationMode.ACCUMULATING,
+            allowed_lateness=_SecondsDuration(allowed_lateness_seconds),
+        )
+
+    return (build_trigger_policy,)
 
 
 @app.cell
